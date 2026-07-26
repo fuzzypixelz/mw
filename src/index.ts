@@ -2,7 +2,16 @@
 
 import yargs from "yargs";
 import { hideBin } from "yargs/helpers";
-import { parse, type ParseResult } from "@markwhen/parser";
+import {
+  flat,
+  parse,
+  toDateRange,
+  toDateRangeIso,
+  type DateRange,
+  type ParseResult,
+  type Recurrence,
+} from "@markwhen/parser";
+import RRulePackage from "@markwhen/rrule";
 import { readFileSync, writeFileSync, watch } from "fs";
 import { fileURLToPath } from "url";
 import path from "path";
@@ -21,7 +30,9 @@ const er = (m: string) => {
 type ViewType = "timeline" | "calendar" | "resume" | "json";
 
 const argv = yargs(hideBin(process.argv))
-  .usage("$0 <inputFile> [-o <outputType>] [-d <destination>]")
+  .usage(
+    "$0 <inputFile> [-o <outputType>] [-d <destination>] [--auto-center]"
+  )
   .option("outputType", {
     alias: "o",
     choices: ["json", "timeline", "calendar", "resume"],
@@ -32,6 +43,11 @@ const argv = yargs(hideBin(process.argv))
     string: true,
     description:
       'Output destination, e.g., "timeline.html". If "output" is not specified, will infer the output from the filename. For example, "MyTimeline.json" will produce json, "product_calendar.html" will produce the calendar view, "personal_timeline.html" will produce the timeline view, etc.',
+  })
+  .option("auto-center", {
+    boolean: true,
+    default: false,
+    description: "Center timeline output on its full event range when loaded",
   })
   .option("port", {
     alias: "p",
@@ -70,16 +86,117 @@ function templateHtml(viewType: Exclude<ViewType, "json">) {
   return templateHtml;
 }
 
-const appState = (parsed: ParseResult, rawText: string) => ({
+const appState = (
+  parsed: ParseResult,
+  rawText: string,
+  viewType: Exclude<ViewType, "json">
+) => ({
   rawText,
-  parsed: [parsed],
+  parsed: viewType === "timeline" ? parsed : [parsed],
   transformed: parsed.events,
 });
+
+const recurrenceLimit = 100;
+
+function expandRange(dateRange: DateRange, recurrence: Recurrence) {
+  const duration = dateRange.toDateTime.diff(dateRange.fromDateTime);
+  const rule = new RRulePackage.RRule({
+    ...recurrence,
+    until: recurrence.until
+      ? DateTime.fromISO(recurrence.until).toJSDate()
+      : undefined,
+    dtstart: dateRange.fromDateTime.toJSDate(),
+  });
+  const starts: DateTime[] = [];
+  rule.all((date, index) => {
+    if (index >= recurrenceLimit) {
+      return false;
+    }
+    starts.push(DateTime.fromJSDate(date));
+    return true;
+  });
+
+  return starts.length
+    ? starts.map((fromDateTime) => ({
+        fromDateTime,
+        toDateTime: fromDateTime.plus(duration),
+      }))
+    : [dateRange];
+}
+
+function fullEventRange(parsed: ParseResult): DateRange {
+  let fullRange: DateRange | undefined;
+
+  for (const event of flat(parsed.events)) {
+    const eventRange = toDateRange(event.dateRangeIso);
+    const eventRanges = event.recurrence
+      ? expandRange(eventRange, event.recurrence)
+      : [eventRange];
+
+    for (const range of eventRanges) {
+      fullRange = fullRange
+        ? {
+            fromDateTime:
+              +range.fromDateTime < +fullRange.fromDateTime
+                ? range.fromDateTime
+                : fullRange.fromDateTime,
+            toDateTime:
+              +range.toDateTime > +fullRange.toDateTime
+                ? range.toDateTime
+                : fullRange.toDateTime,
+          }
+        : range;
+    }
+  }
+
+  return (
+    fullRange || {
+      fromDateTime: DateTime.now().minus({ years: 5 }),
+      toDateTime: DateTime.now().plus({ years: 5 }),
+    }
+  );
+}
+
+function autoCenterScript(parsed: ParseResult) {
+  const message = {
+    type: "jumpToRange",
+    request: true,
+    id: "markwhen_auto_center",
+    params: { dateRangeIso: toDateRangeIso(fullEventRange(parsed)) },
+  };
+
+  return `window.addEventListener("load", function () {
+  window.postMessage(${JSON.stringify(message)}, "*");
+}, { once: true });`;
+}
+
+function initialStateScript(
+  parsed: ParseResult,
+  rawText: string,
+  viewType: Exclude<ViewType, "json">,
+  autoCenter: boolean,
+  wsPort?: number
+) {
+  const scripts = [];
+  if (wsPort) {
+    scripts.push(`var __markwhen_wss_url = "ws://localhost:${wsPort}"`);
+  }
+  scripts.push(
+    `var __markwhen_initial_state = ${JSON.stringify(
+      appState(parsed, rawText, viewType)
+    )}`
+  );
+  if (autoCenter) {
+    scripts.push(autoCenterScript(parsed));
+  }
+  return scripts.join(";\n");
+}
 
 function getInitialHtml(
   parsed: ParseResult,
   rawText: string,
-  viewType: ViewType
+  viewType: ViewType,
+  autoCenter: boolean = false
 ) {
   if (viewType === "json") {
     return JSON.stringify(parsed);
@@ -87,9 +204,12 @@ function getInitialHtml(
 
   return injectScript(
     templateHtml(viewType),
-    `var __markwhen_initial_state = ${JSON.stringify(
-      appState(parsed, rawText)
-    )}`
+    initialStateScript(
+      parsed,
+      rawText,
+      viewType,
+      autoCenter && viewType === "timeline"
+    )
   );
 }
 
@@ -187,6 +307,23 @@ async function main() {
     }
   }
 
+  if (!outputType) {
+    const headerPreferredView = parsed.header?.preferredView;
+    if (
+      headerPreferredView &&
+      ["timeline", "resume", "calendar"].includes(headerPreferredView)
+    ) {
+      outputType = headerPreferredView as Exclude<ViewType, "json">;
+    } else {
+      outputType = "timeline";
+    }
+  }
+
+  if (args.autoCenter && outputType !== "timeline") {
+    er("--auto-center can only be used with timeline output");
+    return;
+  }
+
   if (serving) {
     if (outputType === "json") {
       console.log(
@@ -206,7 +343,11 @@ async function main() {
             type: "state",
             request: true,
             id: `markwhen_1234`,
-            params: appState(parsed, rawText),
+            params: appState(
+              parsed,
+              rawText,
+              outputType as Exclude<ViewType, "json">
+            ),
           })
         );
       });
@@ -214,21 +355,15 @@ async function main() {
 
     const app = express();
     app.get("/", (req, res) => {
-      if (!outputType) {
-        const headerPreferredView = parsed.header?.preferredView;
-        if (
-          headerPreferredView &&
-          ["timeline", "resume", "calendar"].includes(headerPreferredView)
-        ) {
-          outputType = headerPreferredView as Exclude<ViewType, "json">;
-        } else {
-          outputType = "timeline";
-        }
-      }
       const html = injectScript(
         templateHtml(outputType as Exclude<ViewType, "json">),
-        `var __markwhen_wss_url = "ws://localhost:${wsPort}"; 
-var __markwhen_initial_state = ${JSON.stringify(appState(parsed, rawText))}`
+        initialStateScript(
+          parsed,
+          rawText,
+          outputType as Exclude<ViewType, "json">,
+          args.autoCenter,
+          wsPort
+        )
       );
       res.status(200).send(html);
     });
@@ -241,18 +376,12 @@ var __markwhen_initial_state = ${JSON.stringify(appState(parsed, rawText))}`
     writeFileSync(destination || "timeline.mw.json", asJson);
     return;
   } else {
-    if (!outputType) {
-      const headerPreferredView = parsed.header?.preferredView;
-      if (
-        headerPreferredView &&
-        ["timeline", "resume", "calendar"].includes(headerPreferredView)
-      ) {
-        outputType = headerPreferredView as Exclude<ViewType, "json">;
-      } else {
-        outputType = "timeline";
-      }
-    }
-    const initialHtml = getInitialHtml(parsed, rawText, outputType);
+    const initialHtml = getInitialHtml(
+      parsed,
+      rawText,
+      outputType,
+      args.autoCenter
+    );
     writeFileSync(destination || `${outputType}.html`, initialHtml);
   }
 }

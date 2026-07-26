@@ -1,58 +1,40 @@
-# @markwhen/mw
+# Fork of mark-when/mw@fc1accb
 
-`mw` is the [markwhen](https://docs.markwhen.com) command line interface (CLI). You can use it to parse markwhen files and optionally render a view of it (timeline+gantt/calendar/resume).
+See [upstream README](https://github.com/mark-when/mw/blob/fc1accbd8bc8cbd483de3100bb74adb8a470b24e/README.md).
 
-All html output is self-contained; js and css are inlined and there are no external scripts.
+This fork exists because I needed an `--auto-center` flag for timeline output.
 
 ## Installation
 
+Clone and build the fork, then install it globally:
+
 ```sh
-npm i -g @markwhen/mw
+git clone https://github.com/fuzzypixelz/mw.git
+cd mw
+pnpm install
+pnpm build
+pnpm add --global .
 ```
+
+This installs the `mw` executable and may replace another globally installed
+version of `@markwhen/mw`.
 
 ## Usage
 
-### Output HTML
+Generate a self-contained timeline that centers its full event range when the
+page loads:
 
 ```sh
-mw [serve] <input_file> [<destination>] [-o <outputType>] [-d <destination>] [-p <port>] [-s <socket_port>]
+mw project.mw project-timeline.html --auto-center
 ```
 
-| Option        | Description                                                                                                                                                                                                                       |
-| ------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `serve`       | If provided, will start a server at the specified `port` and watch the `input_file` for changes                                                                                                                                   |
-| `outputType`  | one of `json` \| `timeline` \| `calendar` \| `resume`                                                                                                                                                                             |
-| `destination` | File to write to. Output type can be inferred from the filename if `outputType` is not specified; i.e., files ending in `timeline.html` will produce the timeline view, files ending in `json` will produce the raw parse output. |
-| `port`        | If serving, port to serve from                                                                                                                                                                                                    |
-| `socketPort`  | If serving, socket port to serve from                                                                                                                                                                                             |
-
-Parse markwhen document and output json:
+The flag also works when serving a timeline with live updates:
 
 ```sh
-mw project.mw
-# -> outputs timeline.mw.json
+mw serve project.mw --outputType timeline --auto-center
+# Open http://localhost:3000
 ```
 
-Render a timeline view:
-
-```sh
-mw my_markwhen_file.mw timeline.html
-# -> outputs timeline.html (timeline+gantt view)
-```
-
-Render a calendar view:
-
-```sh
-mw ThingsToDo.mw ThingsToDo-calendar.html
-# -> outputs ThingsToDo-calendar.html (calendar view - inferred from the filename)
-```
-
-### Start a server and watch file
-
-`mw serve <input_file>` will start a server and reflect changes to the input file.
-
-Watch `projects.mw` and get immediate updates in `localhost:3000`:
-
-```sh
-mw serve projects.mw -o calendar
-```
+`--auto-center` only applies to timeline output. Using it with `json`,
+`calendar`, or `resume` output returns an error. It centers once on initial page
+load; subsequent live updates do not reset the viewport.
